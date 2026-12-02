@@ -27,7 +27,7 @@ const OFFICER_ALIASES = [
 
 const PC_DB = "visit-compliance-pc-raw-data";
 const PC_DB_VERSION = 1;
-const PC_READER_VERSION = "pc-response-dashboard-plan-v17-shared-snapshot-never-visited";
+const PC_READER_VERSION = "pc-response-dashboard-plan-v18-response-month-plan";
 const DRIVE_WATCH_MS = 1000;
 const LEGACY_SHARED_SNAPSHOT_URL = "./data/shared_snapshot.json";
 const attendanceApi = () => globalThis.ShwapnoAttendance || null;
@@ -1459,7 +1459,19 @@ async function findResponseFile(files) {
   }
 }
 
-async function findScheduleFile(files, responseFile) {
+function scheduleForResponseMonth(schedule, parsedResponse) {
+  const snapshotDate = parsedResponse.responses.reduce((latest, response) => response.responseDate > latest ? response.responseDate : latest, "0000-00-00");
+  const month = snapshotDate.slice(0, 7);
+  const assignments = schedule.assignments.filter(assignment => assignment.plannedDate.slice(0, 7) === month);
+  if (!assignments.length) {
+    throw new Error(`The visit plan “${schedule.fileName}” has no planned visits for ${dateLabel(snapshotDate)}. Keep that month's Zonal/RHO schedule in the same folder as the response workbook.`);
+  }
+  // Choose the reporting period from accepted response dates and workbook
+  // contents. Upload time and the filename cannot identify the correct month.
+  return { ...schedule, assignments };
+}
+
+async function findScheduleFile(files, responseFile, parsedResponse = null) {
   // Prefer filenames that clearly look like a visit plan, but also probe the
   // remaining Excel workbooks for the required Zonal/RHO sheets.  This avoids
   // rejecting a perfectly valid plan just because the user renamed the file.
@@ -1471,11 +1483,13 @@ async function findScheduleFile(files, responseFile) {
   const remaining = all
     .filter((file) => scheduleFilePriority(file) >= 99)
     .sort((a, b) => b.lastModified - a.lastModified || a.name.localeCompare(b.name));
+  const responses = parsedResponse || await readResponseWorkbook(responseFile);
   for (const file of [...preferred, ...remaining]) {
     try {
-      return { file, schedule: await readScheduleWorkbook(file) };
+      const schedule = scheduleForResponseMonth(await readScheduleWorkbook(file), responses);
+      return { file, schedule };
     } catch {
-      // Not a usable Zonal/RHO visit-plan workbook. Try the next workbook.
+      // Unusable workbook or a different reporting month. Try the next plan.
     }
   }
   return null;
@@ -1726,7 +1740,7 @@ class PcRawDataSource {
       const responseSource = await findResponseFile(files);
       this.setStatus({ kind: "reading", message: "Response Summary loaded (" + responseSource.parsed.responses.length.toLocaleString() + " responses). Checking for a local Zonal/RHO visit plan…" });
       await browserYield();
-      const scheduleSource = await findScheduleFile(files, responseSource.file);
+      const scheduleSource = await findScheduleFile(files, responseSource.file, responseSource.parsed);
       const signature = PC_READER_VERSION + "|" + fileSignature(responseSource.file) + "|" + (scheduleSource ? fileSignature(scheduleSource.file) : "retained-plan");
       if (signature === this.currentSignature && this.currentData) {
         this.currentFolderSignature = currentFolderSignature;
@@ -1768,7 +1782,7 @@ class PcRawDataSource {
       this.setStatus({ kind: "reading", message: "Reading the selected PC folder…" });
       await browserYield();
       const responseSource = await findResponseFile(files);
-      const scheduleSource = await findScheduleFile(files, responseSource.file);
+      const scheduleSource = await findScheduleFile(files, responseSource.file, responseSource.parsed);
       const signature = fileSignature(responseSource.file) + "|" + (scheduleSource ? fileSignature(scheduleSource.file) : "retained-plan");
       await this.applyResponseFile(
         responseSource.file,
@@ -1802,6 +1816,7 @@ class PcRawDataSource {
       schedule = retainedSchedule(this.scheduleBaseData || this.baseData);
       schedule.isRaw = false;
     }
+    schedule = scheduleForResponseMonth(schedule, responseData);
     const baseline = this.currentData || this.baseData;
     this.setStatus({ kind: "reading", message: "Calculating dashboard from the loaded Response Summary and visit plan…" });
     await browserYield();
@@ -2067,15 +2082,15 @@ class GoogleDriveRawDataSource {
       }
       let scheduleFile = null;
       let parsedSchedule = null;
-      for (const meta of scheduleMetas.slice(0, 4)) {
+      for (const meta of scheduleMetas) {
         try {
           this.setStatus({ kind: "reading", message: `Checking visit plan ${meta.name}…` });
           const file = await this.drive.downloadFile(meta);
-          const parsed = await readScheduleWorkbook(file);
+          const parsed = scheduleForResponseMonth(await readScheduleWorkbook(file), parsedResponse);
           scheduleFile = file;
           parsedSchedule = parsed;
           break;
-        } catch { /* Try the next clearly named visit-plan workbook. */ }
+        } catch { /* Try the next plan until its dates match the response month. */ }
       }
       await this.applyResponseFile(responseFile, scheduleFile, signature, parsedResponse, parsedSchedule, parsedAttendance, folder);
       this.startWatching();
@@ -2095,6 +2110,7 @@ class GoogleDriveRawDataSource {
       schedule = retainedSchedule(this.scheduleBaseData || this.baseData);
       schedule.isRaw = false;
     }
+    schedule = scheduleForResponseMonth(schedule, parsedResponse);
     this.setStatus({ kind: "reading", message: "Calculating Visit Compliance and matching outlet In/Out times…" });
     await browserYield();
     const data = calculateLocalDashboard(this.currentData || this.baseData, schedule, parsedResponse, responseFile, "google-drive", parsedAttendance);
