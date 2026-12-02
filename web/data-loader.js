@@ -27,15 +27,15 @@ const OFFICER_ALIASES = [
 
 const PC_DB = "visit-compliance-pc-raw-data";
 const PC_DB_VERSION = 1;
-const PC_READER_VERSION = "pc-response-dashboard-plan-v18-response-month-plan";
+const PC_READER_VERSION = "pc-response-dashboard-plan-v19-selected-plan-month";
 const DRIVE_WATCH_MS = 1000;
 const LEGACY_SHARED_SNAPSHOT_URL = "./data/shared_snapshot.json";
 const attendanceApi = () => globalThis.ShwapnoAttendance || null;
 
 const DEFAULT_DEFINITIONS = Object.freeze({
   fullMonth: "Total Planned Visits (Full Month) counts every scheduled assignment in the current visit plan (local Zonal/RHO workbook when present, otherwise the dashboard visit plan).",
-  tillDate: "Total Planned Visits (Till Date) counts scheduled assignments on or before the response snapshot date.",
-  accepted: "Accepted Responses counts unique Response Summary rows with Response ID, Date, Site Code and Created By User ID.",
+  tillDate: "Total Planned Visits (Till Date) counts assignments in the selected plan month due by the snapshot date, using the current date in Bangladesh and stopping at month end.",
+  accepted: "Accepted Responses counts unique Response Summary rows in the selected plan month through the snapshot date, with Response ID, Date, Site Code and Created By User ID.",
   plannedDate: "Planned-Date Responses match the same officer, outlet code and planned date.",
   other: "Other / Unplanned Responses do not match the same officer, outlet code and planned date.",
   completed: "Distinct Planned Visits Completed counts each due assignment once.",
@@ -1142,9 +1142,21 @@ function dateLabel(iso) {
   return new Intl.DateTimeFormat("en-US", { month: "long", year: "numeric", timeZone: "UTC" }).format(date);
 }
 
+function visitReportDate(now = new Date()) {
+  return new Intl.DateTimeFormat("en-CA", { year: "numeric", month: "2-digit", day: "2-digit", timeZone: "Asia/Dhaka" }).format(now);
+}
+
 function calculateLocalDashboard(baseData, schedule, parsedResponse, responseFile, sourceMode, attendanceData = null) {
-  const snapshotDate = parsedResponse.responses.reduce((latest, response) => response.responseDate > latest ? response.responseDate : latest, "0000-00-00");
-  const resolved = resolveResponses(parsedResponse.responses, schedule.assignments);
+  schedule = scheduleForSelectedMonth(schedule);
+  const now = new Date().toISOString();
+  const reportPeriodStart = schedule.planMonth + "-01";
+  const [year, month] = schedule.planMonth.split("-").map(Number);
+  const reportPeriodEnd = new Date(Date.UTC(year, month, 0)).toISOString().slice(0, 10);
+  const today = visitReportDate(new Date(now));
+  const snapshotDate = today < reportPeriodEnd ? today : reportPeriodEnd;
+  const latestResponseDate = parsedResponse.responses.reduce((latest, response) => response.responseDate > latest ? response.responseDate : latest, "") || null;
+  const reportResponses = parsedResponse.responses.filter(response => response.responseDate >= reportPeriodStart && response.responseDate <= snapshotDate);
+  const resolved = resolveResponses(reportResponses, schedule.assignments);
   const attendanceMatch = attendanceApi()?.matchResponses(resolved.responses, attendanceData?.entries || []) || {
     responses: resolved.responses,
     matchedCount: 0,
@@ -1333,15 +1345,18 @@ function calculateLocalDashboard(baseData, schedule, parsedResponse, responseFil
   const statusOrder = { RHO: 0, Unmapped: 1, Zonal: 2 };
   const officers = [...metrics.values()].sort((a, b) => (statusOrder[a.status] ?? 9) - (statusOrder[b.status] ?? 9) || a.officer.localeCompare(b.officer, undefined, { sensitivity: "base" }));
   const baseMeta = baseData?.metadata || {};
-  const now = new Date().toISOString();
   const uniqueUnmapped = [...new Set(responses.filter((row) => row.resolutionMethod === "unmapped").map((row) => row.officer))].sort();
-  const reportMonth = dateLabel(snapshotDate);
+  const reportMonth = dateLabel(reportPeriodStart);
   return {
     metadata: {
       ...baseMeta,
       title: reportMonth + " Visit Compliance Dashboard",
       subtitle: baseMeta.subtitle || "Officer-wise planned visit and audit-response performance",
       snapshotDate,
+      latestResponseDate,
+      planMonth: schedule.planMonth,
+      reportPeriodStart,
+      reportPeriodEnd,
       reportMonth,
       scheduleFile: schedule.fileName,
       scheduleSource: schedule.isRaw ? "selected PC raw-data folder" : "dashboard visit-plan snapshot",
@@ -1358,6 +1373,9 @@ function calculateLocalDashboard(baseData, schedule, parsedResponse, responseFil
         fullMonthAssignments: schedule.assignments.length,
         tillDateAssignments: due.length,
         acceptedResponses: responses.length,
+        acceptedInFile: parsedResponse.responses.length,
+        beforeReportMonthIgnored: parsedResponse.responses.filter(response => response.responseDate < reportPeriodStart).length,
+        afterSnapshotIgnored: parsedResponse.responses.filter(response => response.responseDate > snapshotDate).length,
         duplicateResponseIdsIgnored: parsedResponse.diagnostics.duplicateResponseIdsIgnored,
         rejectedResponseRows: parsedResponse.diagnostics.rejectedResponseRows,
         resolutionCounts: resolved.resolutionCounts,
@@ -1375,7 +1393,7 @@ function calculateLocalDashboard(baseData, schedule, parsedResponse, responseFil
     officers,
     details,
     outlets,
-    definitions: { ...DEFAULT_DEFINITIONS, ...(baseData?.definitions || {}), neverVisited: DEFAULT_DEFINITIONS.neverVisited },
+    definitions: { ...DEFAULT_DEFINITIONS, ...(baseData?.definitions || {}), tillDate: DEFAULT_DEFINITIONS.tillDate, accepted: DEFAULT_DEFINITIONS.accepted, neverVisited: DEFAULT_DEFINITIONS.neverVisited },
   };
 }
 
@@ -1384,7 +1402,7 @@ function fileSignature(file) {
 }
 
 function folderSignature(files) {
-  return [PC_READER_VERSION, ...files
+  return [PC_READER_VERSION, visitReportDate(), ...files
     .map((file) => fileSignature(file))
     .sort()]
     .join("||");
@@ -1459,19 +1477,17 @@ async function findResponseFile(files) {
   }
 }
 
-function scheduleForResponseMonth(schedule, parsedResponse) {
-  const snapshotDate = parsedResponse.responses.reduce((latest, response) => response.responseDate > latest ? response.responseDate : latest, "0000-00-00");
-  const month = snapshotDate.slice(0, 7);
-  const assignments = schedule.assignments.filter(assignment => assignment.plannedDate.slice(0, 7) === month);
+function scheduleForSelectedMonth(schedule) {
+  const planMonth = schedule.assignments.reduce((latest, assignment) => assignment.plannedDate.slice(0, 7) > latest ? assignment.plannedDate.slice(0, 7) : latest, "");
+  const assignments = schedule.assignments.filter(assignment => assignment.plannedDate.slice(0, 7) === planMonth);
   if (!assignments.length) {
-    throw new Error(`The visit plan “${schedule.fileName}” has no planned visits for ${dateLabel(snapshotDate)}. Keep that month's Zonal/RHO schedule in the same folder as the response workbook.`);
+    throw new Error(`The visit plan “${schedule.fileName}” has no planned visits. Select a Zonal/RHO schedule containing planned dates.`);
   }
-  // Choose the reporting period from accepted response dates and workbook
-  // contents. Upload time and the filename cannot identify the correct month.
-  return { ...schedule, assignments };
+  // The selected plan owns the reporting month even before its first response.
+  return { ...schedule, assignments, planMonth };
 }
 
-async function findScheduleFile(files, responseFile, parsedResponse = null) {
+async function findScheduleFile(files, responseFile) {
   // Prefer filenames that clearly look like a visit plan, but also probe the
   // remaining Excel workbooks for the required Zonal/RHO sheets.  This avoids
   // rejecting a perfectly valid plan just because the user renamed the file.
@@ -1483,13 +1499,12 @@ async function findScheduleFile(files, responseFile, parsedResponse = null) {
   const remaining = all
     .filter((file) => scheduleFilePriority(file) >= 99)
     .sort((a, b) => b.lastModified - a.lastModified || a.name.localeCompare(b.name));
-  const responses = parsedResponse || await readResponseWorkbook(responseFile);
   for (const file of [...preferred, ...remaining]) {
     try {
-      const schedule = scheduleForResponseMonth(await readScheduleWorkbook(file), responses);
+      const schedule = scheduleForSelectedMonth(await readScheduleWorkbook(file));
       return { file, schedule };
     } catch {
-      // Unusable workbook or a different reporting month. Try the next plan.
+      // Not a usable Zonal/RHO visit-plan workbook. Try the next plan.
     }
   }
   return null;
@@ -1740,8 +1755,8 @@ class PcRawDataSource {
       const responseSource = await findResponseFile(files);
       this.setStatus({ kind: "reading", message: "Response Summary loaded (" + responseSource.parsed.responses.length.toLocaleString() + " responses). Checking for a local Zonal/RHO visit plan…" });
       await browserYield();
-      const scheduleSource = await findScheduleFile(files, responseSource.file, responseSource.parsed);
-      const signature = PC_READER_VERSION + "|" + fileSignature(responseSource.file) + "|" + (scheduleSource ? fileSignature(scheduleSource.file) : "retained-plan");
+      const scheduleSource = await findScheduleFile(files, responseSource.file);
+      const signature = PC_READER_VERSION + "|" + visitReportDate() + "|" + fileSignature(responseSource.file) + "|" + (scheduleSource ? fileSignature(scheduleSource.file) : "retained-plan");
       if (signature === this.currentSignature && this.currentData) {
         this.currentFolderSignature = currentFolderSignature;
         this.setStatus({ kind: "live", message: "Response live from the selected PC raw-data folder. Only Response Summary is read." });
@@ -1782,7 +1797,7 @@ class PcRawDataSource {
       this.setStatus({ kind: "reading", message: "Reading the selected PC folder…" });
       await browserYield();
       const responseSource = await findResponseFile(files);
-      const scheduleSource = await findScheduleFile(files, responseSource.file, responseSource.parsed);
+      const scheduleSource = await findScheduleFile(files, responseSource.file);
       const signature = fileSignature(responseSource.file) + "|" + (scheduleSource ? fileSignature(scheduleSource.file) : "retained-plan");
       await this.applyResponseFile(
         responseSource.file,
@@ -1816,7 +1831,7 @@ class PcRawDataSource {
       schedule = retainedSchedule(this.scheduleBaseData || this.baseData);
       schedule.isRaw = false;
     }
-    schedule = scheduleForResponseMonth(schedule, responseData);
+    schedule = scheduleForSelectedMonth(schedule);
     const baseline = this.currentData || this.baseData;
     this.setStatus({ kind: "reading", message: "Calculating dashboard from the loaded Response Summary and visit plan…" });
     await browserYield();
@@ -2059,6 +2074,7 @@ class GoogleDriveRawDataSource {
       const attendanceMetas = folderMetas.filter(isAttendanceFilename).slice(0, 12);
       const signature = [
         PC_READER_VERSION,
+        visitReportDate(),
         this.drive.remoteSignature(responseMeta),
         scheduleMetas.length ? scheduleMetas.map(meta => this.drive.remoteSignature(meta)).sort().join("||") : "dashboard-plan",
         attendanceMetas.length ? attendanceMetas.map(meta => this.drive.remoteSignature(meta)).sort().join("||") : "no-attendance",
@@ -2086,11 +2102,11 @@ class GoogleDriveRawDataSource {
         try {
           this.setStatus({ kind: "reading", message: `Checking visit plan ${meta.name}…` });
           const file = await this.drive.downloadFile(meta);
-          const parsed = scheduleForResponseMonth(await readScheduleWorkbook(file), parsedResponse);
+          const parsed = scheduleForSelectedMonth(await readScheduleWorkbook(file));
           scheduleFile = file;
           parsedSchedule = parsed;
           break;
-        } catch { /* Try the next plan until its dates match the response month. */ }
+        } catch { /* Try the next usable visit-plan workbook. */ }
       }
       await this.applyResponseFile(responseFile, scheduleFile, signature, parsedResponse, parsedSchedule, parsedAttendance, folder);
       this.startWatching();
@@ -2110,7 +2126,7 @@ class GoogleDriveRawDataSource {
       schedule = retainedSchedule(this.scheduleBaseData || this.baseData);
       schedule.isRaw = false;
     }
-    schedule = scheduleForResponseMonth(schedule, parsedResponse);
+    schedule = scheduleForSelectedMonth(schedule);
     this.setStatus({ kind: "reading", message: "Calculating Visit Compliance and matching outlet In/Out times…" });
     await browserYield();
     const data = calculateLocalDashboard(this.currentData || this.baseData, schedule, parsedResponse, responseFile, "google-drive", parsedAttendance);

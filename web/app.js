@@ -1,4 +1,4 @@
-import { attachGoogleDriveDataSource, getDataStatus, loadDashboardData, reconcileNeverVisitedByOutlet, shouldUseSharedVisitSnapshot } from "./data-loader.js?v=visit-response-month-plan-v18";
+import { attachGoogleDriveDataSource, getDataStatus, loadDashboardData, reconcileNeverVisitedByOutlet, shouldUseSharedVisitSnapshot } from "./data-loader.js?v=visit-selected-plan-month-v19";
 import { publishIfSignedIn, readCloudSnapshot } from "./supabase-sync.js?v=visit-compliance-v12-supabase";
 import { downloadCompiledBackupWorkbook } from "./backup-export.js?v=compiled-backup-v1";
 
@@ -201,7 +201,7 @@ function visitSnapshotSummary(data, dataLoad = {}) {
     .toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" })).join(", ");
   return [
     `Snapshot refreshed: ${data?.officers?.length ? fmtSnapshotTimestamp(refreshedAt) : "Not published yet"}`,
-    `Latest response: ${m.snapshotDate ? fmtDate(m.snapshotDate) : "Not available"}`,
+    `Latest response: ${(m.latestResponseDate || m.snapshotDate) ? fmtDate(m.latestResponseDate || m.snapshotDate) : "Not available"}`,
     planLabel ? `Visit plan: ${planLabel}` : "",
   ].filter(Boolean).join(" · ");
 }
@@ -582,6 +582,7 @@ function renderReconciliation(meta) {
   const dupes = Number(d.duplicateResponseIdsIgnored) || 0;
   const rawRows = inFile + rejected + dupes;
   const afterSnap = Number(d.afterSnapshotIgnored) || 0;
+  const beforeReport = Number(d.beforeReportMonthIgnored) || 0;
   const accepted = Number(d.acceptedResponses) || 0;
   const unmapped = Number(d.unmappedOfficerResponses) || 0;
   const unscheduled = Number(d.responsesForUnscheduledOutlets) || 0;
@@ -591,6 +592,7 @@ function renderReconciliation(meta) {
     ["Rejected — missing Response ID, Date, Site Code or Officer", -rejected, "drop", "These rows cannot be attributed to an outlet or officer."],
     ["Ignored — duplicate Response ID", -dupes, "drop", "The same Response ID appears more than once; only the first is kept."],
     ["Accepted from the file", inFile, "sub", ""],
+    ...(beforeReport ? [["Ignored — before the selected plan month", -beforeReport, "drop", "Earlier-month responses do not count toward the selected month's performance."]] : []),
     [`Ignored — dated after the snapshot (${meta?.snapshotDate || "snapshot"})`, -afterSnap, "drop", "Responses recorded after the snapshot date are out of scope."],
     ["Accepted responses (counted)", accepted, "total", ""],
   ];
