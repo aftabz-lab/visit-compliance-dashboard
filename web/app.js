@@ -1,4 +1,4 @@
-import { attachGoogleDriveDataSource, getDataStatus, loadDashboardData } from "./data-loader.js?v=visit-interactions-v5-shared-snapshot-never-visited";
+import { attachGoogleDriveDataSource, getDataStatus, loadDashboardData, reconcileNeverVisitedByOutlet, shouldUseSharedVisitSnapshot } from "./data-loader.js?v=visit-interactions-v5-shared-snapshot-never-visited";
 import { publishIfSignedIn, readCloudSnapshot } from "./supabase-sync.js?v=visit-compliance-v12-supabase";
 import { downloadCompiledBackupWorkbook } from "./backup-export.js?v=compiled-backup-v1";
 
@@ -185,6 +185,25 @@ function fmtSnapshotTimestamp(value) {
     hour: "numeric", minute: "2-digit", second: "2-digit", hour12: true,
     timeZone: "Asia/Dhaka"
   });
+}
+function visitSnapshotSummary(data, dataLoad = {}) {
+  const m = data?.metadata || {};
+  const refreshedAt = dataLoad.source === "published-shared"
+    ? (dataLoad.lastFetched || m.snapshotTakenAt || m.generatedAt)
+    : (m.snapshotTakenAt || m.generatedAt || dataLoad.lastFetched);
+  const planMonths = new Set();
+  Object.values(data?.details || {}).forEach(detail => {
+    (detail?.planned || []).forEach(plan => {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(plan.plannedDate || "")) planMonths.add(plan.plannedDate.slice(0, 7));
+    });
+  });
+  const planLabel = [...planMonths].sort().map(month => new Date(`${month}-01T00:00:00Z`)
+    .toLocaleDateString("en-GB", { month: "long", year: "numeric", timeZone: "UTC" })).join(", ");
+  return [
+    `Snapshot refreshed: ${data?.officers?.length ? fmtSnapshotTimestamp(refreshedAt) : "Not published yet"}`,
+    `Latest response: ${m.snapshotDate ? fmtDate(m.snapshotDate) : "Not available"}`,
+    planLabel ? `Visit plan: ${planLabel}` : "",
+  ].filter(Boolean).join(" · ");
 }
 function esc(v) { return String(v ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
 function pct(v) { return v == null || Number.isNaN(Number(v)) ? "—" : `${Number(v).toFixed(1)}%`; }
@@ -462,8 +481,7 @@ function renderHeader() {
   document.title = m.title || "Visit Compliance Dashboard";
   $("page-title").textContent = "Visit Compliance";
   $("subtitle").textContent = "Management view · plan, execution and exceptions";
-  const snapshot = m.snapshotDate ? fmtDate(m.snapshotDate) : "Not available";
-  $("snapshot-line").textContent = `Latest response snapshot: ${snapshot}`;
+  $("snapshot-line").textContent = visitSnapshotSummary(state.data, state.dataLoad);
   $("snapshot-note").textContent = "Planned Visits (Till Date) means all scheduled visits due up to the snapshot date. Completion % = (Completed planned visits + extra / unplanned responses) ÷ Planned Visits (Till Date).";
   renderDataSource();
 
@@ -1799,6 +1817,58 @@ function applyDataLoad(nextLoad) {
   render();
 }
 
+const SHARED_VISIT_POLL_MS = 60_000;
+let sharedVisitPollStarted = false;
+let sharedVisitPollBusy = false;
+
+async function pollPublishedVisit() {
+  // Drive-connected pages already refresh their raw files. Other viewers need
+  // to check the shared Visit snapshot too, rather than only polling Trend.
+  if (sharedVisitPollBusy || document.hidden || !state.dataLoad
+    || (state.dataLoad.source === "google-drive" && window.ShwapnoDrive?.cachedToken?.())) return;
+  sharedVisitPollBusy = true;
+  const current = state.dataLoad;
+  try {
+    const row = await readCloudSnapshot("visit");
+    const data = row?.payload?.data || row?.payload?.visitDashboard;
+    if (!data?.metadata?.snapshotDate || !Array.isArray(data.officers) || !data.officers.length
+      || !data.details || typeof data.details !== "object" || Array.isArray(data.details)) return;
+    const shared = {
+      data,
+      generatedAt: row.updated_at || row.payload.generatedAt || data.metadata.snapshotTakenAt || data.metadata.generatedAt || null,
+    };
+    if (state.dataLoad !== current || !shouldUseSharedVisitSnapshot(current, shared)) return;
+    if (shared.generatedAt === current.lastFetched
+      && data.metadata.snapshotTakenAt === current.data?.metadata?.snapshotTakenAt
+      && data.metadata.generatedAt === current.data?.metadata?.generatedAt) return;
+    shared.data = reconcileNeverVisitedByOutlet(data);
+    if (current.localSource) {
+      current.localSource.currentData = shared.data;
+      current.localSource.currentSignature = "published-shared";
+      current.localSource.savedAt = shared.generatedAt;
+    }
+    applyDataLoad({
+      ...current,
+      data: shared.data,
+      source: "published-shared",
+      usingLastData: true,
+      lastFetched: shared.generatedAt,
+      localStatus: { kind: "published", message: "Showing the latest shared cloud snapshot. Connect the shared Google Drive folder to check for a newer Response Summary." },
+    });
+  } catch {
+    // Keep the last successful snapshot during an outage and retry next time.
+  } finally {
+    sharedVisitPollBusy = false;
+  }
+}
+
+function startSharedVisitPolling() {
+  if (sharedVisitPollStarted) return;
+  sharedVisitPollStarted = true;
+  setInterval(pollPublishedVisit, SHARED_VISIT_POLL_MS);
+  document.addEventListener("visibilitychange", () => { if (!document.hidden) pollPublishedVisit(); });
+}
+
 
 function bindDriveSetupModalFix() {
   const modal = document.getElementById("drive-modal");
@@ -1961,6 +2031,7 @@ async function init() {
         renderDataSource();
       },
     });
+    startSharedVisitPolling();
   } catch (err) {
     const owner = window.DashboardDriveOwner?.isOwner?.();
     const detail = owner ? err.message : "The latest published dashboard data could not be loaded.";
